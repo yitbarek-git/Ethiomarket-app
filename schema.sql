@@ -1,8 +1,5 @@
--- ==========================================================
 -- EthioMarket: Production MySQL Schema
 -- Character Set: utf8mb4 (Full support for Ge'ez/Amharic, Tigrinya, Oromo & Somali)
--- ==========================================================
-
 CREATE DATABASE IF NOT EXISTS ethiomarket
   CHARACTER SET utf8mb4
   COLLATE utf8mb4_unicode_ci;

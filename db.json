@@ -850,6 +850,37 @@
   ],
   "orders": [
     {
+      "id": "ethio-ord-978845",
+      "buyerId": "user-admin",
+      "buyerName": "EthioMarket Admin (Selam)",
+      "items": [
+        {
+          "price": 11200,
+          "title": "AirPods Pro (2nd Generation) - USB-C MagSafe Case",
+          "quantity": 1,
+          "productId": "p5"
+        },
+        {
+          "price": 16800,
+          "title": "Samsung Galaxy A15 (128GB Storage, 6GB RAM) - Blue Black",
+          "quantity": 1,
+          "productId": "p40"
+        },
+        {
+          "price": 178000,
+          "title": "Canon EOS R6 Mark II Mirrorless Camera (Body Only)",
+          "quantity": 1,
+          "productId": "p3"
+        }
+      ],
+      "totalAmount": 206150,
+      "paymentMethod": "TELEBIRR",
+      "paymentStatus": "PAID",
+      "deliveryStatus": "PENDING",
+      "chapaRef": "TELEBIRR-AUTH-3TFE7N6GU",
+      "createdAt": "2026-10-01T07:36:59.000Z"
+    },
+    {
       "id": "order-1",
       "buyerId": "user-buyer",
       "buyerName": "Almaz Kebede",

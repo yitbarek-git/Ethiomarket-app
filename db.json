@@ -95,6 +95,18 @@
       "phone": "+251911000000",
       "isVerified": true,
       "createdAt": "2026-09-29T17:23:12.826Z"
+    },
+    {
+      "id": "user-1798322805422",
+      "name": "Yitbarek Kifleyohans",
+      "email": "ykifleyohans@gmail.com",
+      "passwordHash": "scrypt$04c021ee09d4cf757a8bad5116c01987$15eccb8ff6925be1814dd0beebd672302199fa7cbdb6bb62701dd27e72c7fb893bab9f97eb29b7f813834ccec9f22c596c4f4617a70934a82dd6ab81a36f1ccd",
+      "role": "BUYER",
+      "profileImage": "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150&auto=format&fit=crop&q=80",
+      "location": "Bole, Addis Ababa",
+      "phone": "+251 929781996",
+      "isVerified": true,
+      "createdAt": "2026-12-26T22:06:45.000Z"
     }
   ],
   "products": [

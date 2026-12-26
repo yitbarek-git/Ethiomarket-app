@@ -1,9 +1,9 @@
-import React, { useState } from "react";
-import { motion, AnimatePresence } from "motion/react";
+import React, { useEffect, useState } from "react";
+import { motion } from "motion/react";
 import { 
   ShoppingBag, Trash2, Heart, ArrowRight, ShieldCheck, 
   MapPin, Phone, CreditCard, Sparkles, CheckCircle2, 
-  Wallet, ChevronRight, Bookmark, X 
+  ChevronRight, Bookmark
 } from "lucide-react";
 import { useMarketStore } from "../store";
 import { useTranslation } from "../translations";
@@ -27,29 +27,58 @@ export default function CartCheckout() {
   // Local state
   const [shippingAddress, setShippingAddress] = useState("");
   const [shippingPhone, setShippingPhone] = useState(user?.phone || "+251911");
-  const [selectedMethod, setSelectedMethod] = useState<"CASH_ON_DELIVERY" | "TELEBIRR" | "CHAPA">("TELEBIRR");
+  const [selectedMethod, setSelectedMethod] = useState<"CASH_ON_DELIVERY" | "CHAPA">("CHAPA");
 
-  // Gateway Modals
-  const [telebirrModalOpen, setTelebirrModalOpen] = useState(false);
-  const [chapaModalOpen, setChapaModalOpen] = useState(false);
+  // Order and payment state
   const [orderSuccessId, setOrderSuccessId] = useState<string | null>(null);
-
-  // Telebirr simulation portal inputs
-  const [telebirrPhone, setTelebirrPhone] = useState(user?.phone || "+251911");
-  const [telebirrOtp, setTelebirrOtp] = useState("");
-  const [telebirrLoading, setTelebirrLoading] = useState(false);
-
-  // Chapa transfer simulation inputs
-  const [chapaName, setChapaName] = useState(user?.name || "");
-  const [chapaCard, setChapaCard] = useState("4000 1234 5678 9010");
-  const [chapaCvc, setChapaCvc] = useState("123");
-  const [chapaLoading, setChapaLoading] = useState(false);
+  const [pendingOrderId, setPendingOrderId] = useState<string | null>(() => localStorage.getItem("ethio_pending_order"));
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [paymentNotice, setPaymentNotice] = useState("");
 
   // Math totals
   const totalItemCount = cart.reduce((sum, item) => sum + item.quantity, 0);
   const subtotal = cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
   const shippingFee = subtotal > 0 ? 150 : 0; // standard 150 Birr delivery fee
   const orderTotal = subtotal + shippingFee;
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const returnedOrderId = params.get("order_id");
+    if (params.get("payment_return") !== "1" || !returnedOrderId || !user) return;
+    let active = true;
+    const verifyReturnedPayment = async () => {
+      setPaymentNotice("Checking your payment with Chapa…");
+      try {
+        const result = await fetch(`/api/payments/orders/${encodeURIComponent(returnedOrderId)}/verify`, {
+          headers: { Authorization: `Bearer ${useMarketStore.getState().token}` },
+        });
+        const payload = await result.json();
+        if (!result.ok || !payload.success) throw new Error(payload.error || "Unable to verify payment");
+        if (!active) return;
+        if (payload.data.paymentState === "successful") {
+          setOrderSuccessId(returnedOrderId);
+          setPendingOrderId(null);
+          localStorage.removeItem("ethio_pending_order");
+          localStorage.removeItem("ethio_pending_payment_method");
+          setPaymentNotice("Payment confirmed. Your order is ready to track.");
+          clearCart();
+        } else if (payload.data.paymentState === "failed" || payload.data.paymentState === "cancelled") {
+          setPaymentNotice("Payment was not completed. Return to checkout to retry. Your cart is still available.");
+        } else {
+          setPaymentNotice("Payment is still processing. Check your order history again shortly.");
+        }
+      } catch (err) {
+        if (active) setPaymentNotice(err instanceof Error ? err.message : "Payment is still processing. Check again shortly.");
+      } finally {
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete("payment_return");
+        cleanUrl.searchParams.delete("order_id");
+        window.history.replaceState({}, "", cleanUrl);
+      }
+    };
+    void verifyReturnedPayment();
+    return () => { active = false; };
+  }, [user, clearCart]);
 
   // Handles Checkout submission
   const handleInitiatePayment = async (e: React.FormEvent) => {
@@ -68,92 +97,58 @@ export default function CartCheckout() {
       return;
     }
 
-    // Direct routing to corresponding payment portals
-    if (selectedMethod === "TELEBIRR") {
-      setTelebirrModalOpen(true);
-    } else if (selectedMethod === "CHAPA") {
-      setChapaModalOpen(true);
-    } else {
-      // Cash on Delivery - process order right away
-      await processCompletedOrder("PENDING");
-    }
+    await processOrder();
   };
 
-  // Triggers Backend order placements
-  const processCompletedOrder = async (payStatus: "PAID" | "PENDING") => {
-    try {
-      const orderItems = cart.map((it) => ({
-        productId: it.id,
-        title: it.title,
-        price: it.price,
-        quantity: it.quantity,
-      }));
-
-      const res = await fetch("/api/orders", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          buyerId: user?.id,
-          buyerName: user?.name,
-          items: orderItems,
-          totalAmount: orderTotal,
-          paymentMethod: selectedMethod,
-          phone: shippingPhone,
-        }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        // If payment was already processed paid in modal simulation, update status in server
-        if (payStatus === "PAID") {
-          await fetch(`/api/orders/${data.data.id}/status`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ paymentStatus: "PAID" }),
-          });
-        }
-        setOrderSuccessId(data.data.id);
-        clearCart();
-        addNotification(`Order placed successfully! Transaction Ref: ${data.data.id}`);
-      } else {
-        addNotification(data.error || "Order placement failed.");
-      }
-    } catch (err: any) {
-      console.error(err);
-      addNotification("Network error trying to contact order APIs.");
-    }
-  };
-
-  // Telebirr simulation trigger
-  const handleTelebirrSubmit = async () => {
-    if (!telebirrOtp.trim()) {
-      addNotification("Please enter the 4-digit SMS verification code.");
+  const processOrder = async () => {
+    if (pendingOrderId && selectedMethod !== "CHAPA") {
+      setPaymentNotice("This checkout already has a Chapa order. Select Chapa to retry it safely.");
       return;
     }
+    setCheckoutLoading(true);
     try {
-      setTelebirrLoading(true);
-      // Simulate API handshake latency
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      setTelebirrModalOpen(false);
-      setTelebirrOtp("");
-      await processCompletedOrder("PAID");
+      let orderId = pendingOrderId;
+      if (!orderId) {
+        const res = await fetch("/api/orders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${useMarketStore.getState().token}` },
+          body: JSON.stringify({
+            items: cart.map((item) => ({ productId: item.id, quantity: item.quantity })),
+            paymentMethod: selectedMethod,
+            shippingAddress,
+            shippingPhone,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || "Order placement failed.");
+        orderId = data.data.id;
+        setPendingOrderId(orderId);
+        localStorage.setItem("ethio_pending_order", orderId);
+        localStorage.setItem("ethio_pending_payment_method", "CHAPA");
+      }
+      if (selectedMethod === "CHAPA") {
+        const paymentRes = await fetch("/api/payments/chapa/initialize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${useMarketStore.getState().token}` },
+          body: JSON.stringify({ orderId }),
+        });
+        const payment = await paymentRes.json();
+        if (!paymentRes.ok || !payment.success) throw new Error(payment.error || "Could not start Chapa checkout");
+        window.location.assign(payment.data.checkoutUrl);
+      } else {
+        setOrderSuccessId(orderId);
+        setPendingOrderId(null);
+        localStorage.removeItem("ethio_pending_order");
+        localStorage.removeItem("ethio_pending_payment_method");
+        clearCart();
+        addNotification(`Order placed successfully! Transaction Ref: ${orderId}`);
+      }
     } catch (err) {
-      console.error(err);
+      const message = err instanceof Error ? err.message : "Network error contacting the order service.";
+      setPaymentNotice(message);
+      addNotification(message);
     } finally {
-      setTelebirrLoading(false);
-    }
-  };
-
-  // Chapa Simulation trigger
-  const handleChapaSubmit = async () => {
-    try {
-      setChapaLoading(true);
-      await new Promise((resolve) => setTimeout(resolve, 1800));
-      setChapaModalOpen(false);
-      await processCompletedOrder("PAID");
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setChapaLoading(false);
+      setCheckoutLoading(false);
     }
   };
 
@@ -192,7 +187,7 @@ export default function CartCheckout() {
               <span className="font-bold text-neutral-900 tracking-wider text-[10px] bg-amber-100 px-2 py-0.5 rounded uppercase">{selectedMethod}</span>
             </div>
             <div className="flex justify-between text-xs text-neutral-500">
-              <span>Total Paid:</span>
+              <span>{selectedMethod === "CHAPA" ? "Verified payment:" : "Amount due:"}</span>
               <span className="font-bold text-neutral-900">{orderTotal.toLocaleString()} ETB</span>
             </div>
           </div>
@@ -410,22 +405,6 @@ export default function CartCheckout() {
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
-                    onClick={() => setSelectedMethod("TELEBIRR")}
-                    className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
-                      selectedMethod === "TELEBIRR" 
-                        ? "border-emerald-500 bg-emerald-50/40 font-bold text-emerald-900" 
-                        : "border-neutral-200 hover:bg-neutral-50 text-neutral-700"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <Wallet className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span className="text-xs">{t("payWithTelebirr")}</span>
-                    </div>
-                    {selectedMethod === "TELEBIRR" && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
-                  </button>
-
-                  <button
-                    type="button"
                     onClick={() => setSelectedMethod("CHAPA")}
                     className={`p-3 rounded-xl border flex items-center justify-between cursor-pointer transition-all ${
                       selectedMethod === "CHAPA" 
@@ -459,10 +438,10 @@ export default function CartCheckout() {
 
               <button
                 type="submit"
-                disabled={cart.length === 0}
+                disabled={cart.length === 0 || checkoutLoading}
                 className="w-full py-3.5 bg-neutral-950 text-white font-semibold rounded-xl text-xs hover:bg-neutral-800 transition-all cursor-pointer disabled:opacity-50"
               >
-                {t("checkout")} ({orderTotal.toLocaleString()} ETB)
+                {checkoutLoading ? "Starting secure checkout?" : `${t("checkout")} (${orderTotal.toLocaleString()} ETB)`}
               </button>
             </form>
           </div>
@@ -470,162 +449,7 @@ export default function CartCheckout() {
       )}
 
 
-      {/* =======================================================
-          GATEWAY MODAL SIMULATION: TELEBIRR
-          ======================================================= */}
-      <AnimatePresence>
-        {telebirrModalOpen && (
-          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-            <motion.div 
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-emerald-900 text-white rounded-3xl p-5 sm:p-6 w-full max-w-sm max-h-[90vh] overflow-y-auto border border-emerald-500 relative shadow-2xl space-y-4 sm:space-y-5"
-            >
-              <button 
-                onClick={() => setTelebirrModalOpen(false)}
-                className="absolute top-4 right-4 text-emerald-200 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-
-              <div className="text-center space-y-2">
-                <span className="text-[10px] font-mono tracking-widest font-bold bg-white/20 px-3 py-1 rounded inline-block uppercase">telebirr simulator</span>
-                <h3 className="text-lg font-bold font-sans">Payment verification portal</h3>
-                <p className="text-xs text-emerald-100 max-w-xs mx-auto">
-                  A verification code has been simulated for your number to debit <strong>{orderTotal.toLocaleString()} ETB</strong>.
-                </p>
-              </div>
-
-              <div className="space-y-4 pt-2">
-                {/* Simulated fields */}
-                <div className="space-y-1">
-                  <label className="text-[9px] font-mono font-semibold uppercase block text-emerald-200">Telebirr Mobile Number</label>
-                  <input
-                    type="tel"
-                    value={telebirrPhone}
-                    onChange={(e) => setTelebirrPhone(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 bg-emerald-950 border border-emerald-600 rounded-lg text-xs outline-none text-white font-mono"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[9px] font-mono font-semibold uppercase block text-emerald-200">4-Digit SMS verification OTP</label>
-                  <input
-                    type="text"
-                    placeholder="Enter any validation digits e.g. 1234"
-                    maxLength={4}
-                    value={telebirrOtp}
-                    onChange={(e) => setTelebirrOtp(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 bg-emerald-950 border border-emerald-600 rounded-lg text-xs text-center outline-none text-white font-mono placeholder:text-emerald-500"
-                  />
-                </div>
-
-                <button
-                  onClick={handleTelebirrSubmit}
-                  disabled={telebirrLoading}
-                  className="w-full py-3 bg-white text-emerald-900 rounded-xl font-bold text-xs hover:bg-emerald-50 active:scale-98 transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  {telebirrLoading ? (
-                    <>
-                      <div className="w-4 h-4 rounded-full border-2 border-emerald-950 border-t-transparent animate-spin"></div>
-                      Verifying mobile wallet...
-                    </>
-                  ) : (
-                    "Authorize Telebirr Debit"
-                  )}
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-
-      {/* =======================================================
-          GATEWAY MODAL SIMULATION: CHAPA
-          ======================================================= */}
-      <AnimatePresence>
-        {chapaModalOpen && (
-          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-            <motion.div 
-              initial={{ scale: 0.95, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-zinc-950 text-white rounded-3xl p-5 sm:p-6 w-full max-w-sm max-h-[90vh] overflow-y-auto border border-amber-500/30 relative shadow-2xl space-y-4 sm:space-y-5"
-            >
-              <button 
-                onClick={() => setChapaModalOpen(false)}
-                className="absolute top-4 right-4 text-neutral-300 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-
-              <div className="text-center space-y-2">
-                <span className="text-[10px] font-mono tracking-widest font-bold bg-amber-500/15 text-amber-500 border border-amber-500/30 px-3 py-1 rounded inline-block uppercase">chapa checkout</span>
-                <h3 className="text-lg font-bold font-sans">Verified Card authorization</h3>
-                <p className="text-xs text-neutral-400 max-w-xs mx-auto">
-                  Rerouting safely to Chapa transaction portal. Total checkout: <span className="font-bold text-white">{orderTotal.toLocaleString()} ETB</span>.
-                </p>
-              </div>
-
-              <div className="space-y-4 pt-2">
-                {/* Simulated form fields */}
-                <div className="space-y-1">
-                  <label className="text-[9px] font-mono font-semibold uppercase block text-neutral-500">Holder Full Name</label>
-                  <input
-                    type="text"
-                    value={chapaName}
-                    onChange={(e) => setChapaName(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 bg-neutral-900 border border-neutral-800 rounded-lg text-xs outline-none text-white font-mono"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[9px] font-mono font-semibold uppercase block text-neutral-500">Credit / Bank card number</label>
-                  <input
-                    type="text"
-                    value={chapaCard}
-                    onChange={(e) => setChapaCard(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 bg-neutral-900 border border-neutral-800 rounded-lg text-xs outline-none text-white font-mono"
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <label className="text-[9px] font-mono font-semibold uppercase block text-neutral-500">CVV</label>
-                  <input
-                    type="password"
-                    maxLength={3}
-                    value={chapaCvc}
-                    onChange={(e) => setChapaCvc(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 bg-neutral-900 border border-neutral-800 rounded-lg text-xs text-center outline-none text-white font-mono"
-                  />
-                </div>
-
-                <button
-                  onClick={handleChapaSubmit}
-                  disabled={chapaLoading}
-                  className="w-full py-3 bg-gradient-to-r from-amber-500 to-yellow-500 text-neutral-950 font-bold rounded-xl text-xs hover:from-amber-600 hover:to-yellow-600 transition-all cursor-pointer flex items-center justify-center gap-1.5"
-                >
-                  {chapaLoading ? (
-                    <>
-                      <div className="w-4 h-4 rounded-full border-2 border-neutral-950 border-t-transparent animate-spin"></div>
-                      Encrypting credit transfer...
-                    </>
-                  ) : (
-                    "Authorize Chapa checkout"
-                  )}
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {paymentNotice && <p role="status" className="text-sm text-neutral-600">{paymentNotice}</p>}
     </div>
   );
 }

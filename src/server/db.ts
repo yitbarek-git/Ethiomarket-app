@@ -46,10 +46,16 @@ export interface Order {
   buyerName: string;
   items: OrderItem[];
   totalAmount: number;
+  deliveryAddress?: string;
+  deliveryPhone?: string;
   paymentMethod: "CHAPA" | "TELEBIRR" | "CASH_ON_DELIVERY";
-  paymentStatus: "PENDING" | "PAID" | "FAILED";
+  paymentStatus: "PENDING" | "PAID" | "FAILED" | "PROCESSING" | "CANCELLED";
   deliveryStatus: "PENDING" | "SHIPPED" | "DELIVERED" | "CANCELLED";
   chapaRef?: string;
+  chapaReference?: string;
+  paymentCurrency?: string;
+  paymentState?: "pending" | "processing" | "successful" | "failed" | "cancelled";
+  paymentUpdatedAt?: string;
   createdAt: string;
 }
 

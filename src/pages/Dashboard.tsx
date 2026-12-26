@@ -13,7 +13,8 @@ import { Product, Message, Order, User as UserType } from "../types";
 
 export default function Dashboard() {
   const { 
-    user, 
+    user,
+    token,
     setUser, 
     setCurrentPage, 
     addNotification, 
@@ -84,7 +85,7 @@ export default function Dashboard() {
       }
 
       // 2. Fetch conversions threads
-      const msgRes = await fetch(`/api/messages/user/${user.id}`);
+      const msgRes = await fetch(`/api/messages/user/${user.id}`, { headers: { Authorization: `Bearer ${token}` } });
       const mData = await msgRes.json();
       if (mData.success) {
         setConversations(mData.data);
@@ -98,13 +99,13 @@ export default function Dashboard() {
       }
 
       if (user.role === "VENDOR") {
-        const ordRes = await fetch(`/api/orders/vendor/${user.id}`);
+        const ordRes = await fetch(`/api/orders/vendor/${user.id}`, { headers: { Authorization: `Bearer ${token}` } });
         const oData = await ordRes.json();
         if (oData.success) setVendorOrders(oData.data);
       }
 
       if (user.role === "BUYER") {
-        const ordRes = await fetch(`/api/orders/user/${user.id}`);
+        const ordRes = await fetch(`/api/orders/user/${user.id}`, { headers: { Authorization: `Bearer ${token}` } });
         const oData = await ordRes.json();
         if (oData.success) setBuyerOrders(oData.data);
       }
@@ -163,7 +164,7 @@ export default function Dashboard() {
 
       const res = await fetch("/api/messages", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           text: replyText,
           senderId: user.id,
@@ -193,7 +194,7 @@ export default function Dashboard() {
       setProfSaving(true);
       const res = await fetch("/api/auth/profile", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           userId: user.id,
           name: profName,
@@ -226,7 +227,7 @@ export default function Dashboard() {
       setSubmitting(true);
       const res = await fetch("/api/products", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           title: newTitle,
           category: newCategory,
@@ -306,7 +307,7 @@ export default function Dashboard() {
     }
     setConfirmDeleteId(null);
     try {
-      const res = await fetch(`/api/products/${prodId}`, { method: "DELETE" });
+      const res = await fetch(`/api/products/${prodId}`, { method: "DELETE", headers: { Authorization: `Bearer ${token}` } });
       const data = await res.json();
       if (data.success) {
         setDbProducts(dbProducts.filter((p) => p.id !== prodId));
@@ -323,7 +324,7 @@ export default function Dashboard() {
     try {
       const res = await fetch(`/api/products/${prodId}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ isApproved: approved }),
       });
       const data = await res.json();
@@ -566,7 +567,7 @@ export default function Dashboard() {
                             <div className="text-right">
                               <span className="text-xs font-semibold block text-neutral-900 font-mono">{ord.totalAmount.toLocaleString()} ETB</span>
                               <span className={`px-2 py-0.5 rounded text-[10px] uppercase font-bold text-white block mt-1 ${
-                                ord.paymentStatus === "PAID" ? "bg-emerald-500" : "bg-rose-500"
+                                ord.paymentStatus === "PAID" ? "bg-emerald-500" : ["PENDING", "PROCESSING"].includes(ord.paymentStatus) ? "bg-amber-500" : "bg-rose-500"
                               }`}>{ord.paymentStatus}</span>
                             </div>
                             
@@ -713,7 +714,7 @@ export default function Dashboard() {
                             <div className="text-right">
                               <span className="text-xs font-semibold block text-neutral-900 font-mono">{ord.totalAmount.toLocaleString()} ETB</span>
                               <span className={`px-2.5 py-0.5 rounded text-[9px] uppercase font-bold text-white block mt-1 ${
-                                ord.paymentStatus === "PAID" ? "bg-emerald-500" : "bg-rose-500"
+                                ord.paymentStatus === "PAID" ? "bg-emerald-500" : ["PENDING", "PROCESSING"].includes(ord.paymentStatus) ? "bg-amber-500" : "bg-rose-500"
                               }`}>{ord.paymentStatus}</span>
                             </div>
 

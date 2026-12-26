@@ -120,7 +120,7 @@ Planned enhancements include:
 - Image uploads
 - User profiles
 - Admin dashboard
-- Payment integration
+- Chapa online payments (requires merchant configuration and test-mode validation)
 - Enhanced security and validation
 - Production deployment and optimization
 
@@ -185,3 +185,15 @@ For commercial use or collaboration inquiries, please contact the developer dire
 ---
 
 ⭐ **EthioMarket** is an ongoing software engineering project focused on learning, building, and improving through real-world development.
+
+## Chapa payments
+
+Checkout uses Chapa API v2 Hosted Checkout. The server calculates order totals from current product records, creates a unique merchant reference, initializes checkout with an idempotency key, and redirects the customer to Chapa. A return redirect only prompts server verification. Orders are marked paid only after Chapa's verification API confirms the merchant reference, ETB currency, and exact amount.
+
+Configure `CHAPA_SECRET_KEY` with a Chapa test private key during development, `CHAPA_BASE_URL` as `https://api.chapa.global/v2`, and `CHAPA_RETURN_URL` as the externally reachable `/api/payments/chapa/return` URL. Configure a payment webhook in the Chapa Dashboard to POST to `/api/payments/chapa/webhook` with Signature authentication, then set the signing value as `CHAPA_WEBHOOK_SECRET`. The webhook validates the raw request body using `x-chapa-signature` before independently verifying the payment.
+
+Chapa API v2 does not use `callback_url`. Its documented flow uses `return_url` for customer navigation and authenticated webhooks for asynchronous updates. Public HTTPS is required for webhook delivery. Test-mode Chapa credentials are required to validate live provider behavior. Keep private keys on the server.
+
+MySQL startup upgrades existing orders with payment reference, currency, state, and timestamp columns. Back up the database before production deployment. Embedded JSON fallback storage is not durable or concurrency-safe and must not be used for production payments. Set a long random `SESSION_SECRET` before production.
+
+The development server is `npm run dev`. Run `npm run lint` for TypeScript checks and `npm run build` for production assets.

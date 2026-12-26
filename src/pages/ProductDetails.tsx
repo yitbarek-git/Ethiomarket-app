@@ -14,7 +14,8 @@ interface ProductDetailsProps {
 
 export default function ProductDetails({ productId }: ProductDetailsProps) {
   const { 
-    user, 
+    user,
+    token,
     setCurrentPage, 
     addToCart, 
     toggleWishlist, 
@@ -113,7 +114,7 @@ export default function ProductDetails({ productId }: ProductDetailsProps) {
       setReviewSubmitLoading(true);
       const res = await fetch("/api/reviews", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
           productId: product.id,
           reviewerId: user.id,
@@ -208,7 +209,7 @@ export default function ProductDetails({ productId }: ProductDetailsProps) {
         // Update product in backend with description
         const updateRes = await fetch(`/api/products/${product.id}`, {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify({ description: data.data.text })
         });
         const updateData = await updateRes.json();

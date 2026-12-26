@@ -174,14 +174,34 @@ class MySQLDatabaseManager {
           buyer_name VARCHAR(255) NOT NULL,
           items_json JSON NOT NULL,
           total_amount DECIMAL(12, 2) NOT NULL,
+          delivery_address VARCHAR(512) NULL,
+          delivery_phone VARCHAR(64) NULL,
           payment_method ENUM('CHAPA', 'TELEBIRR', 'CASH_ON_DELIVERY') NOT NULL DEFAULT 'CASH_ON_DELIVERY',
-          payment_status ENUM('PENDING', 'PAID', 'FAILED') NOT NULL DEFAULT 'PENDING',
+          payment_status ENUM('PENDING', 'PAID', 'FAILED', 'PROCESSING', 'CANCELLED') NOT NULL DEFAULT 'PENDING',
           delivery_status ENUM('PENDING', 'SHIPPED', 'DELIVERED', 'CANCELLED') NOT NULL DEFAULT 'PENDING',
           chapa_ref VARCHAR(255),
+          chapa_reference VARCHAR(255),
+          payment_state VARCHAR(24) NOT NULL DEFAULT 'pending',
+          payment_currency CHAR(3) NOT NULL DEFAULT 'ETB',
+          payment_updated_at DATETIME NULL,
           created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
           INDEX idx_orders_buyer (buyer_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
+
+      // Upgrade existing installations without deleting or rewriting orders.
+      const [orderColumns]: any = await this.pool.query(`
+        SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders'
+      `);
+      const columnNames = new Set(orderColumns.map((column: any) => column.COLUMN_NAME));
+      if (!columnNames.has('chapa_reference')) await this.pool.query(`ALTER TABLE orders ADD COLUMN chapa_reference VARCHAR(255) NULL`);
+      if (!columnNames.has('payment_state')) await this.pool.query(`ALTER TABLE orders ADD COLUMN payment_state VARCHAR(24) NOT NULL DEFAULT 'pending'`);
+      if (!columnNames.has('payment_currency')) await this.pool.query(`ALTER TABLE orders ADD COLUMN payment_currency CHAR(3) NOT NULL DEFAULT 'ETB'`);
+      if (!columnNames.has('payment_updated_at')) await this.pool.query(`ALTER TABLE orders ADD COLUMN payment_updated_at DATETIME NULL`);
+      if (!columnNames.has('delivery_address')) await this.pool.query(`ALTER TABLE orders ADD COLUMN delivery_address VARCHAR(512) NULL`);
+      if (!columnNames.has('delivery_phone')) await this.pool.query(`ALTER TABLE orders ADD COLUMN delivery_phone VARCHAR(64) NULL`);
+      await this.pool.query(`ALTER TABLE orders MODIFY payment_status ENUM('PENDING', 'PAID', 'FAILED', 'PROCESSING', 'CANCELLED') NOT NULL DEFAULT 'PENDING'`);
 
       // 4. Messages Table
       await this.pool.query(`
@@ -521,10 +541,16 @@ class MySQLDatabaseManager {
           buyerName: r.buyer_name,
           items: typeof r.items_json === "string" ? JSON.parse(r.items_json) : (r.items_json || []),
           totalAmount: parseFloat(r.total_amount),
+          deliveryAddress: r.delivery_address || undefined,
+          deliveryPhone: r.delivery_phone || undefined,
           paymentMethod: r.payment_method,
           paymentStatus: r.payment_status,
           deliveryStatus: r.delivery_status,
           chapaRef: r.chapa_ref || undefined,
+          chapaReference: r.chapa_reference || undefined,
+          paymentState: r.payment_state || 'pending',
+          paymentCurrency: r.payment_currency || 'ETB',
+          paymentUpdatedAt: r.payment_updated_at ? new Date(r.payment_updated_at).toISOString() : undefined,
           createdAt: new Date(r.created_at).toISOString(),
         }));
       } catch (e) {
@@ -546,26 +572,38 @@ class MySQLDatabaseManager {
     if (this.isConnected && this.pool) {
       try {
         await this.pool.query(
-          `INSERT INTO orders (id, buyer_id, buyer_name, items_json, total_amount, payment_method, payment_status, delivery_status, chapa_ref, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO orders (id, buyer_id, buyer_name, items_json, total_amount, delivery_address, delivery_phone, payment_method, payment_status, delivery_status, chapa_ref, chapa_reference, payment_state, payment_currency, payment_updated_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON DUPLICATE KEY UPDATE
              buyer_name = VALUES(buyer_name),
              items_json = VALUES(items_json),
              total_amount = VALUES(total_amount),
+             delivery_address = VALUES(delivery_address),
+             delivery_phone = VALUES(delivery_phone),
              payment_method = VALUES(payment_method),
              payment_status = VALUES(payment_status),
              delivery_status = VALUES(delivery_status),
-             chapa_ref = VALUES(chapa_ref)`,
+             chapa_ref = VALUES(chapa_ref),
+             chapa_reference = VALUES(chapa_reference),
+             payment_state = VALUES(payment_state),
+             payment_currency = VALUES(payment_currency),
+             payment_updated_at = VALUES(payment_updated_at)`,
           [
             order.id,
             order.buyerId,
             order.buyerName,
             JSON.stringify(order.items),
             order.totalAmount,
+            order.deliveryAddress || null,
+            order.deliveryPhone || null,
             order.paymentMethod,
             order.paymentStatus,
             order.deliveryStatus,
             order.chapaRef || null,
+            order.chapaReference || null,
+            order.paymentState || 'pending',
+            order.paymentCurrency || 'ETB',
+            order.paymentUpdatedAt ? new Date(order.paymentUpdatedAt) : null,
             new Date(order.createdAt),
           ]
         );

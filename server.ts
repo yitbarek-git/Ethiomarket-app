@@ -9,17 +9,25 @@ import { User, Product, Order, Message, Review } from "./src/server/db";
 import { GoogleGenAI } from "@google/genai";
 import { searchAndRankProducts, parseSearchIntent } from "./src/utils/search";
 
-// ==========================================
+
 // SECURITY & PASSWORD HASHING UTILITIES
-// ==========================================
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString("hex");
-  const hash = crypto.createHmac("sha256", salt).update(password).digest("hex");
-  return `sha256$${salt}$${hash}`;
+  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${hash}`;
 }
 
 export function verifyPassword(plainPassword: string, storedHash: string): boolean {
   if (!plainPassword || !storedHash) return false;
+  if (storedHash.startsWith("scrypt$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 3) return false;
+    try {
+      const expected = Buffer.from(parts[2], "hex");
+      const actual = crypto.scryptSync(plainPassword, parts[1], expected.length);
+      return expected.length === actual.length && crypto.timingSafeEqual(actual, expected);
+    } catch { return false; }
+  }
   if (storedHash.startsWith("sha256$")) {
     const parts = storedHash.split("$");
     if (parts.length === 3) {
@@ -64,10 +72,13 @@ function getGeminiClient(): GoogleGenAI | null {
 }
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
 
 // Middleware
-app.use(express.json());
+app.use(express.json({
+  limit: "1mb",
+  verify: (req, _res, buffer) => { (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buffer); },
+}));
 
 // Helper: Simple API response formatters
 const success = (res: express.Response, data: any, status = 200) => {
@@ -84,6 +95,71 @@ async function withTimeout<T>(promise: Promise<T>, ms = 6000): Promise<T> {
       setTimeout(() => reject(new Error(`Operation timed out after ${ms}ms`)), ms)
     ),
   ]);
+}
+
+function authSecret(): string {
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  if (process.env.NODE_ENV === "production") throw new Error("SESSION_SECRET must be configured in production");
+  return "development-only-change-this-session-secret";
+}
+
+function createAuthToken(userId: string): string {
+  const payload = Buffer.from(JSON.stringify({ sub: userId, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 })).toString("base64url");
+  const signature = crypto.createHmac("sha256", authSecret()).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+async function authenticatedUser(req: express.Request): Promise<User | null> {
+  const match = /^Bearer ([^.]+\.[^.]+)$/.exec(req.headers.authorization || "");
+  if (!match) return null;
+  const [payload, signature] = match[1].split(".");
+  const expected = crypto.createHmac("sha256", authSecret()).update(payload).digest();
+  let provided: Buffer;
+  try { provided = Buffer.from(signature, "base64url"); } catch { return null; }
+  if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!claims.sub || claims.exp < Date.now()) return null;
+    return (await mysqlDb.getUsers()).find((user) => user.id === claims.sub) || null;
+  } catch { return null; }
+}
+
+function paymentStatusToOrderStatus(state: NonNullable<Order["paymentState"]>): Order["paymentStatus"] {
+  return ({ pending: "PENDING", processing: "PROCESSING", successful: "PAID", failed: "FAILED", cancelled: "CANCELLED" } as const)[state];
+}
+
+async function verifyChapaPayment(reference: string) {
+  const key = process.env.CHAPA_SECRET_KEY;
+  if (!key) throw new Error("Chapa payments are not configured");
+  const baseUrl = (process.env.CHAPA_BASE_URL || "https://api.chapa.global/v2").replace(/\/$/, "");
+  const response = await fetch(`${baseUrl}/payments/${encodeURIComponent(reference)}/verify`, {
+    headers: { Authorization: `Bearer ${key}` },
+    signal: AbortSignal.timeout(15000),
+  });
+  const body = await response.json() as { status?: string; data?: { status?: string; merchant_reference?: string; chapa_reference?: string; amount?: number; currency?: string } };
+  if (!response.ok || body.status !== "success" || !body.data) throw new Error("Chapa verification could not confirm this payment");
+  return body.data;
+}
+
+async function applyVerifiedPayment(order: Order, reference: string): Promise<Order> {
+  const verified = await verifyChapaPayment(reference);
+  const expectedReference = order.chapaRef;
+  const expectedCents = Math.round(order.totalAmount * 100);
+  if (verified.merchant_reference !== expectedReference || verified.currency !== "ETB" || Number(verified.amount) !== expectedCents) {
+    throw new Error("Verified payment details do not match the order");
+  }
+  const providerState = String(verified.status || "").toUpperCase();
+  const state: NonNullable<Order["paymentState"]> = providerState === "SUCCESS" ? "successful" : providerState === "FAILED" || providerState === "BLOCKED" || providerState === "INCOMPLETE" ? "failed" : providerState === "CANCELLED" ? "cancelled" : "processing";
+  // A verified success is terminal. A delayed, older notification cannot downgrade it.
+  if (order.paymentState !== "successful" || state === "successful") {
+    order.paymentState = state;
+    order.paymentStatus = paymentStatusToOrderStatus(state);
+    order.chapaReference = verified.chapa_reference || reference;
+    order.paymentCurrency = "ETB";
+    order.paymentUpdatedAt = new Date().toISOString();
+    await mysqlDb.saveOrder(order);
+  }
+  return order;
 }
 
 // ==========================================
@@ -103,7 +179,8 @@ app.post("/api/auth/register", async (req, res) => {
     return error(res, "Account with this email already exists");
   }
 
-  const roleValue = (role === "VENDOR" || role === "ADMIN") ? role : "BUYER";
+  // Public registration cannot grant administrator privileges.
+  const roleValue = role === "VENDOR" ? "VENDOR" : "BUYER";
   const newUser: User = {
     id: `user-${Date.now()}`,
     name,
@@ -119,9 +196,9 @@ app.post("/api/auth/register", async (req, res) => {
 
   await mysqlDb.saveUser(newUser);
 
-  // Return simulated JWT token
-  const token = `simulated-jwt-for-${newUser.id}`;
-  return success(res, { user: newUser, token });
+  const token = createAuthToken(newUser.id);
+  const { passwordHash: _passwordHash, ...publicUser } = newUser;
+  return success(res, { user: publicUser, token });
 });
 
 // Login
@@ -140,26 +217,31 @@ app.post("/api/auth/login", async (req, res) => {
     return error(res, "Invalid email or password", 401);
   }
 
-  const token = `simulated-jwt-for-${user.id}`;
-  return success(res, { user, token });
+  const token = createAuthToken(user.id);
+  const { passwordHash: _passwordHash, ...publicUser } = user;
+  return success(res, { user: publicUser, token });
 });
 
 // Profile Management
 app.put("/api/auth/profile", async (req, res) => {
-  const { userId, name, location, phone, profileImage } = req.body;
-  const users = await mysqlDb.getUsers();
-  const user = users.find((u) => u.id === userId);
+  const user = await authenticatedUser(req);
   if (!user) {
-    return error(res, "User not found", 404);
+    return error(res, "Authentication required", 401);
   }
 
-  if (name) user.name = name;
-  if (location) user.location = location;
-  if (phone) user.phone = phone;
-  if (profileImage) user.profileImage = profileImage;
+  const { name, location, phone, profileImage } = req.body;
+  if (name !== undefined && (typeof name !== "string" || name.trim().length < 2 || name.length > 255)) return error(res, "Enter a valid name");
+  if (location !== undefined && (typeof location !== "string" || location.length > 255)) return error(res, "Enter a valid location");
+  if (phone !== undefined && (typeof phone !== "string" || phone.length > 64)) return error(res, "Enter a valid phone number");
+  if (profileImage !== undefined && (typeof profileImage !== "string" || profileImage.length > 2048)) return error(res, "Enter a valid profile image URL");
+  if (name !== undefined) user.name = name.trim();
+  if (location !== undefined) user.location = location.trim();
+  if (phone !== undefined) user.phone = phone.trim();
+  if (profileImage !== undefined) user.profileImage = profileImage;
 
   await mysqlDb.saveUser(user);
-  return success(res, user);
+  const { passwordHash: _passwordHash, ...publicUser } = user;
+  return success(res, publicUser);
 });
 
 
@@ -224,7 +306,10 @@ app.get("/api/products/:id", async (req, res) => {
 // Create product (Vendor)
 app.post("/api/products", async (req, res) => {
   try {
-    const { title, description, price, condition, category, images, stock, location, vendorId, vendorName } = req.body;
+    const user = await authenticatedUser(req);
+    if (!user) return error(res, "Authentication required", 401);
+    if (user.role !== "VENDOR") return error(res, "Vendor account required", 403);
+    const { title, description, price, condition, category, images, stock, location } = req.body;
 
     if (!title || typeof title !== "string" || title.trim().length < 2) {
       return error(res, "Please provide a valid product title (at least 2 characters)");
@@ -236,10 +321,6 @@ app.post("/api/products", async (req, res) => {
     if (!category) {
       return error(res, "Category is required");
     }
-    if (!vendorId) {
-      return error(res, "Vendor context is required");
-    }
-
     const newProduct: Product = {
       id: `prod-${Date.now()}`,
       title: title.trim(),
@@ -253,8 +334,8 @@ app.post("/api/products", async (req, res) => {
       rating: 0,
       isApproved: true,
       isFeatured: false,
-      vendorId,
-      vendorName: vendorName || "Local Merchant",
+      vendorId: user.id,
+      vendorName: user.name,
       createdAt: new Date().toISOString(),
     };
 
@@ -268,11 +349,14 @@ app.post("/api/products", async (req, res) => {
 
 // Edit product (Vendor)
 app.put("/api/products/:id", async (req, res) => {
+  const user = await authenticatedUser(req);
+  if (!user) return error(res, "Authentication required", 401);
   const products = await mysqlDb.getProducts();
   const prod = products.find((p) => p.id === req.params.id);
   if (!prod) {
     return error(res, "Product not found", 404);
   }
+  if (user.role !== "ADMIN" && prod.vendorId !== user.id) return error(res, "Access denied", 403);
 
   const { title, description, price, condition, category, images, stock, location, isApproved, isFeatured } = req.body;
 
@@ -284,8 +368,10 @@ app.put("/api/products/:id", async (req, res) => {
   if (images) prod.images = images;
   if (stock) prod.stock = parseInt(stock);
   if (location) prod.location = location;
-  if (isApproved !== undefined) prod.isApproved = isApproved;
-  if (isFeatured !== undefined) prod.isFeatured = isFeatured;
+  if (user.role === "ADMIN") {
+    if (isApproved !== undefined) prod.isApproved = Boolean(isApproved);
+    if (isFeatured !== undefined) prod.isFeatured = Boolean(isFeatured);
+  }
 
   await mysqlDb.saveProduct(prod);
   return success(res, prod);
@@ -293,6 +379,11 @@ app.put("/api/products/:id", async (req, res) => {
 
 // Delete product
 app.delete("/api/products/:id", async (req, res) => {
+  const user = await authenticatedUser(req);
+  if (!user) return error(res, "Authentication required", 401);
+  const product = (await mysqlDb.getProducts()).find((item) => item.id === req.params.id);
+  if (!product) return error(res, "Product not found", 404);
+  if (user.role !== "ADMIN" && product.vendorId !== user.id) return error(res, "Access denied", 403);
   const deleted = await mysqlDb.deleteProduct(req.params.id);
   if (!deleted) {
     return error(res, "Product not found or delete failed", 404);
@@ -307,18 +398,22 @@ app.delete("/api/products/:id", async (req, res) => {
 
 // Send message
 app.post("/api/messages", async (req, res) => {
-  const { text, senderId, receiverId, senderName, receiverName, productId, productTitle } = req.body;
-  if (!text || !senderId || !receiverId) {
+  const user = await authenticatedUser(req);
+  if (!user) return error(res, "Authentication required", 401);
+  const { text, receiverId, productId, productTitle } = req.body;
+  if (typeof text !== "string" || !text.trim() || text.length > 5000 || !receiverId || receiverId === user.id) {
     return error(res, "Missing message content, sender ID, or receiver ID");
   }
+  const receiver = (await mysqlDb.getUsers()).find((item) => item.id === receiverId);
+  if (!receiver) return error(res, "Recipient not found", 404);
 
   const newMsg: Message = {
     id: `msg-${Date.now()}`,
-    text,
-    senderId,
+    text: text.trim(),
+    senderId: user.id,
     receiverId,
-    senderName: senderName || "Buyer",
-    receiverName: receiverName || "Seller",
+    senderName: user.name,
+    receiverName: receiver.name,
     productId,
     productTitle,
     isRead: false,
@@ -332,6 +427,8 @@ app.post("/api/messages", async (req, res) => {
 // Get conversations & chats for a user
 app.get("/api/messages/user/:userId", async (req, res) => {
   const { userId } = req.params;
+  const user = await authenticatedUser(req);
+  if (!user || user.id !== userId) return error(res, "Access denied", 403);
   const messages = await mysqlDb.getMessages();
   const list = messages.filter(
     (m) => m.senderId === userId || m.receiverId === userId
@@ -342,6 +439,8 @@ app.get("/api/messages/user/:userId", async (req, res) => {
 // Mark messages as read
 app.post("/api/messages/read", async (req, res) => {
   const { senderId, receiverId } = req.body;
+  const user = await authenticatedUser(req);
+  if (!user || user.id !== receiverId) return error(res, "Access denied", 403);
   if (senderId && receiverId) {
     await mysqlDb.markMessagesAsRead(senderId, receiverId);
   }
@@ -355,36 +454,131 @@ app.post("/api/messages/read", async (req, res) => {
 
 // Create checkout orders
 app.post("/api/orders", async (req, res) => {
-  const { buyerId, buyerName, items, totalAmount, paymentMethod } = req.body;
-  if (!buyerId || !items || !items.length || !totalAmount) {
-    return error(res, "Missing purchase details");
+  try {
+    const user = await authenticatedUser(req);
+    if (!user) return error(res, "Please sign in to place an order", 401);
+    const { items, paymentMethod, shippingAddress, shippingPhone } = req.body;
+    if (!Array.isArray(items) || items.length < 1 || items.length > 50) return error(res, "Choose between 1 and 50 products");
+    if (!["CHAPA", "CASH_ON_DELIVERY"].includes(paymentMethod)) return error(res, "Select a supported payment method");
+    if (typeof shippingAddress !== "string" || shippingAddress.trim().length < 5 || shippingAddress.length > 512) return error(res, "Enter a valid delivery address");
+    if (typeof shippingPhone !== "string" || !/^[+0-9 ()-]{7,24}$/.test(shippingPhone.trim())) return error(res, "Enter a valid delivery phone number");
+    const products = await mysqlDb.getProducts();
+    const canonicalItems: Order["items"] = [];
+    for (const item of items) {
+      const product = products.find((p) => p.id === item.productId);
+      const quantity = Number(item.quantity);
+      if (!product || !product.isApproved || !Number.isInteger(quantity) || quantity < 1 || quantity > product.stock) {
+        return error(res, "A product is unavailable or its requested quantity is invalid", 409);
+      }
+      canonicalItems.push({ productId: product.id, title: product.title, price: product.price, quantity });
+    }
+    const subtotal = canonicalItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+    const totalAmount = Math.round((subtotal + (subtotal > 0 ? 150 : 0)) * 100) / 100;
+    const id = `ord_${crypto.randomUUID()}`;
+    const order: Order = {
+      id, buyerId: user.id, buyerName: user.name, items: canonicalItems, totalAmount,
+      deliveryAddress: shippingAddress.trim(), deliveryPhone: shippingPhone.trim(),
+      paymentMethod, paymentStatus: "PENDING", paymentState: "pending", paymentCurrency: "ETB",
+      deliveryStatus: "PENDING", createdAt: new Date().toISOString(),
+    };
+    await mysqlDb.saveOrder(order);
+    return success(res, order, 201);
+  } catch (err) {
+    console.error("Order creation failed", err);
+    return error(res, "Could not place the order", 500);
   }
+});
 
-  const newOrder: Order = {
-    id: `ethio-ord-${Math.floor(100000 + Math.random() * 900000)}`,
-    buyerId,
-    buyerName: buyerName || "EthioBuyer",
-    items,
-    totalAmount: parseFloat(totalAmount),
-    paymentMethod: paymentMethod || "CASH_ON_DELIVERY",
-    paymentStatus: paymentMethod === "CASH_ON_DELIVERY" ? "PENDING" : "PENDING",
-    deliveryStatus: "PENDING",
-    createdAt: new Date().toISOString(),
-  };
+app.post("/api/payments/chapa/initialize", async (req, res) => {
+  try {
+    const user = await authenticatedUser(req);
+    if (!user) return error(res, "Please sign in to continue", 401);
+    if (!process.env.CHAPA_SECRET_KEY) return error(res, "Online payments are not configured", 503);
+    const order = (await mysqlDb.getOrders()).find((item) => item.id === req.body.orderId && item.buyerId === user.id);
+    if (!order || order.paymentMethod !== "CHAPA") return error(res, "Order not found", 404);
+    if (order.paymentState === "successful") return error(res, "This order is already paid", 409);
+    if (["failed", "cancelled"].includes(order.paymentState || "")) {
+      order.chapaRef = undefined;
+      order.chapaReference = undefined;
+    }
+    order.chapaRef ||= `ethio_${order.id}_${crypto.randomBytes(8).toString("hex")}`;
+    order.paymentState = "processing";
+    order.paymentStatus = "PROCESSING";
+    order.paymentUpdatedAt = new Date().toISOString();
+    await mysqlDb.saveOrder(order);
 
-  // Generate payment references for Ethiopian gateways
-  if (paymentMethod === "CHAPA") {
-    newOrder.chapaRef = `CHAPA-TX-${newOrder.id}-${Math.floor(Date.now() / 1000)}`;
-  } else if (paymentMethod === "TELEBIRR") {
-    newOrder.chapaRef = `TELEBIRR-AUTH-${Math.random().toString(36).substr(2, 9).toUpperCase()}`;
+    const baseUrl = (process.env.CHAPA_BASE_URL || "https://api.chapa.global/v2").replace(/\/$/, "");
+    const origin = process.env.CHAPA_RETURN_URL || `${req.protocol}://${req.get("host")}/api/payments/chapa/return`;
+    const response = await fetch(`${baseUrl}/payments/hosted`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.CHAPA_SECRET_KEY}`, "Content-Type": "application/json", "Idempotency-Key": order.chapaRef },
+      body: JSON.stringify({
+        amount: Math.round(order.totalAmount * 100), currency: "ETB", merchant_reference: order.chapaRef,
+        customer: { first_name: user.name.split(/\s+/)[0] || user.name, last_name: user.name.split(/\s+/).slice(1).join(" ") || user.name, email: user.email, phone_number: order.deliveryPhone?.replace(/[ +()-]/g, "") },
+        return_url: `${origin}${origin.includes("?") ? "&" : "?"}order_id=${encodeURIComponent(order.id)}`,
+        meta: { order_id: order.id }, customization: { title: `EthioMarket order ${order.id}`, description: "Marketplace purchase" },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = await response.json() as { status?: string; message?: string; data?: { checkout_url?: string } };
+    if (!response.ok || body.status !== "success" || !body.data?.checkout_url) {
+      order.paymentState = "pending"; order.paymentStatus = "PENDING"; await mysqlDb.saveOrder(order);
+      console.error("Chapa initialization rejected", response.status, body.message);
+      return error(res, "Chapa could not start this payment. Please retry.", 502);
+    }
+    return success(res, { checkoutUrl: body.data.checkout_url, orderId: order.id });
+  } catch (err) {
+    console.error("Chapa initialization failed", err);
+    return error(res, "Payment service is temporarily unavailable", 502);
   }
+});
 
-  await mysqlDb.saveOrder(newOrder);
-  return success(res, newOrder);
+app.get("/api/payments/orders/:orderId/verify", async (req, res) => {
+  try {
+    const user = await authenticatedUser(req);
+    if (!user) return error(res, "Please sign in to check this payment", 401);
+    const order = (await mysqlDb.getOrders()).find((item) => item.id === req.params.orderId && item.buyerId === user.id);
+    if (!order) return error(res, "Order not found", 404);
+    if (order.paymentMethod === "CHAPA" && order.chapaRef && order.paymentState !== "successful") await applyVerifiedPayment(order, order.chapaRef);
+    return success(res, { id: order.id, paymentState: order.paymentState || "pending", paymentStatus: order.paymentStatus });
+  } catch (err) {
+    console.error("Payment verification failed", err);
+    return error(res, "Payment is not yet confirmed. Check again shortly.", 502);
+  }
+});
+
+app.get("/api/payments/chapa/return", (req, res) => {
+  const orderId = typeof req.query.order_id === "string" ? req.query.order_id : "";
+  res.redirect(`/?payment_return=1&order_id=${encodeURIComponent(orderId)}`);
+});
+
+app.post("/api/payments/chapa/webhook", async (req, res) => {
+  const webhookSecret = process.env.CHAPA_WEBHOOK_SECRET;
+  const signature = req.get("x-chapa-signature") || "";
+  const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+  if (!webhookSecret || !rawBody || !/^[a-f0-9]{64}$/i.test(signature)) return res.sendStatus(401);
+  const expected = crypto.createHmac("sha256", webhookSecret).update(rawBody).digest();
+  const received = Buffer.from(signature, "hex");
+  if (received.length !== expected.length || !crypto.timingSafeEqual(received, expected)) return res.sendStatus(401);
+  try {
+    const event = req.body as { webhook_type?: string; event?: string; merchant_reference?: string; chapa_reference?: string; reference?: string };
+    if (event.webhook_type !== "payment") return res.sendStatus(200);
+    const merchantReference = event.merchant_reference;
+    if (typeof merchantReference !== "string") return res.sendStatus(400);
+    const order = (await mysqlDb.getOrders()).find((item) => item.chapaRef === merchantReference);
+    if (!order) return res.sendStatus(404);
+    await applyVerifiedPayment(order, event.chapa_reference || event.reference || merchantReference);
+    return res.sendStatus(200);
+  } catch (err) {
+    console.error("Chapa webhook processing failed", err);
+    return res.sendStatus(503);
+  }
 });
 
 // GET all orders for user
 app.get("/api/orders/user/:userId", async (req, res) => {
+  const user = await authenticatedUser(req);
+  if (!user || user.id !== req.params.userId) return error(res, "Access denied", 403);
   const orders = await mysqlDb.getOrders();
   const list = orders.filter((o) => o.buyerId === req.params.userId);
   return success(res, list);
@@ -393,6 +587,8 @@ app.get("/api/orders/user/:userId", async (req, res) => {
 // GET all orders for vendor products
 app.get("/api/orders/vendor/:vendorId", async (req, res) => {
   const { vendorId } = req.params;
+  const user = await authenticatedUser(req);
+  if (!user || user.id !== vendorId || user.role !== "VENDOR") return error(res, "Access denied", 403);
   const allOrders = await mysqlDb.getOrders();
   const allProducts = await mysqlDb.getProducts();
   const vendorProducts = allProducts.filter((p) => p.vendorId === vendorId);
@@ -400,7 +596,7 @@ app.get("/api/orders/vendor/:vendorId", async (req, res) => {
 
   const filtered = allOrders.filter((ord) => {
     return ord.items.some((it) => vendorProductIds.has(it.productId));
-  }).map((ord) => {
+  }).filter((ord) => ord.paymentMethod !== "CHAPA" || ord.paymentState === "successful").map((ord) => {
     const itemsBelonging = ord.items.filter((it) => vendorProductIds.has(it.productId));
     const totalForVendor = itemsBelonging.reduce((sum, it) => sum + it.price * it.quantity, 0);
     return {
@@ -421,9 +617,13 @@ app.put("/api/orders/:id/status", async (req, res) => {
     return error(res, "Order not found", 404);
   }
 
-  const { paymentStatus, deliveryStatus } = req.body;
-  if (paymentStatus) ord.paymentStatus = paymentStatus;
-  if (deliveryStatus) ord.deliveryStatus = deliveryStatus;
+  const user = await authenticatedUser(req);
+  if (!user || user.id !== ord.buyerId) return error(res, "Access denied", 403);
+  const { deliveryStatus } = req.body;
+  if (ord.paymentMethod === "CHAPA" && ord.paymentState !== "successful" && ["SHIPPED", "DELIVERED"].includes(deliveryStatus)) {
+    return error(res, "Online orders must have a verified successful payment before fulfillment", 409);
+  }
+  if (deliveryStatus && ["PENDING", "SHIPPED", "DELIVERED", "CANCELLED"].includes(deliveryStatus)) ord.deliveryStatus = deliveryStatus;
 
   await mysqlDb.saveOrder(ord);
   return success(res, ord);
@@ -435,18 +635,22 @@ app.put("/api/orders/:id/status", async (req, res) => {
 // ==========================================
 
 app.post("/api/reviews", async (req, res) => {
-  const { productId, reviewerId, reviewerName, rating, comment } = req.body;
-  if (!productId || !reviewerId || !rating) {
+  const user = await authenticatedUser(req);
+  if (!user) return error(res, "Authentication required", 401);
+  const { productId, rating, comment } = req.body;
+  if (!productId || !rating) {
     return error(res, "Missing product ID, Reviewer context, or rating value");
   }
+  if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5) return error(res, "Rating must be between 1 and 5");
+  if (!(await mysqlDb.getProducts()).some((product) => product.id === productId)) return error(res, "Product not found", 404);
 
   const newReview: Review = {
     id: `rev-${Date.now()}`,
     productId,
-    reviewerId,
-    reviewerName: reviewerName || "Verified Buyer",
-    rating: parseInt(rating),
-    comment: comment || "",
+    reviewerId: user.id,
+    reviewerName: user.name,
+    rating: Number(rating),
+    comment: typeof comment === "string" ? comment.trim().slice(0, 5000) : "",
     createdAt: new Date().toISOString(),
   };
 
@@ -478,32 +682,11 @@ const adminCustomActivityLogs: ActivityLog[] = [];
 // Server-side Middleware: Verify Administrator Privileges
 async function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   try {
-    const authHeader = req.headers.authorization || "";
-    const customUserId = (req.headers["x-user-id"] as string) || "";
-    let userId = "";
-
-    if (authHeader.startsWith("Bearer ")) {
-      const token = authHeader.substring(7);
-      if (token.startsWith("simulated-jwt-for-")) {
-        userId = token.replace("simulated-jwt-for-", "");
-      } else {
-        userId = token;
-      }
-    } else if (customUserId) {
-      userId = customUserId;
-    }
-
-    if (!userId) {
-      return error(res, "Access denied. Authentication required.", 401);
-    }
-
-    const users = await mysqlDb.getUsers();
-    const user = users.find((u) => u.id === userId);
-
-    if (!user || user.role !== "ADMIN") {
+    const user = await authenticatedUser(req);
+    if (!user) return error(res, "Access denied. Authentication required.", 401);
+    if (user.role !== "ADMIN") {
       return error(res, "Access denied. Administrator privileges required.", 403);
     }
-
     (req as any).adminUser = user;
     next();
   } catch (err: any) {
@@ -754,7 +937,7 @@ app.get("/api/admin/orders", requireAdminAuth, async (req, res) => {
 // 7. Update Order Status (Admin)
 app.put("/api/admin/orders/:id/status", requireAdminAuth, async (req, res) => {
   try {
-    const { deliveryStatus, paymentStatus } = req.body;
+    const { deliveryStatus } = req.body;
     const orders = await mysqlDb.getOrders();
     const order = orders.find((o) => o.id === req.params.id);
 
@@ -762,8 +945,10 @@ app.put("/api/admin/orders/:id/status", requireAdminAuth, async (req, res) => {
       return error(res, "Order not found", 404);
     }
 
-    if (deliveryStatus) order.deliveryStatus = deliveryStatus;
-    if (paymentStatus) order.paymentStatus = paymentStatus;
+    if (order.paymentMethod === "CHAPA" && order.paymentState !== "successful" && ["SHIPPED", "DELIVERED"].includes(deliveryStatus)) {
+      return error(res, "Online orders must have a verified successful payment before fulfillment", 409);
+    }
+    if (deliveryStatus && ["PENDING", "SHIPPED", "DELIVERED", "CANCELLED"].includes(deliveryStatus)) order.deliveryStatus = deliveryStatus;
 
     await mysqlDb.saveOrder(order);
 
@@ -771,7 +956,7 @@ app.put("/api/admin/orders/:id/status", requireAdminAuth, async (req, res) => {
       id: `act-ord-stat-${Date.now()}`,
       type: "ORDER_STATUS",
       title: "Order Status Updated",
-      description: `Order #${order.id.slice(-6)} updated to Delivery: ${order.deliveryStatus}, Payment: ${order.paymentStatus}`,
+      description: `Order #${order.id.slice(-6)} updated to Delivery: ${order.deliveryStatus}`,
       timestamp: new Date().toISOString(),
     });
 
@@ -782,7 +967,7 @@ app.put("/api/admin/orders/:id/status", requireAdminAuth, async (req, res) => {
   }
 });
 
-app.get("/api/admin/stats", async (req, res) => {
+app.get("/api/admin/stats", requireAdminAuth, async (req, res) => {
   const products = await mysqlDb.getProducts();
   const users = await mysqlDb.getUsers();
   const orders = await mysqlDb.getOrders();
@@ -1118,8 +1303,17 @@ Return ONLY the translated text without introductory phrases or quotes.`;
 // ==========================================
 
 async function start() {
+  if (process.env.NODE_ENV === "production" && !process.env.SESSION_SECRET) {
+    throw new Error("SESSION_SECRET must be set before starting in production");
+  }
+  if (process.env.NODE_ENV === "production" && process.env.CHAPA_SECRET_KEY) {
+    if (!process.env.CHAPA_RETURN_URL?.startsWith("https://") || !process.env.CHAPA_WEBHOOK_SECRET) {
+      throw new Error("Production Chapa requires an HTTPS CHAPA_RETURN_URL and CHAPA_WEBHOOK_SECRET");
+    }
+  }
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
+      configLoader: "runner",
       server: { middlewareMode: true },
       appType: "spa",
     });

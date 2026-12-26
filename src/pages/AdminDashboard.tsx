@@ -61,7 +61,6 @@ export default function AdminDashboard() {
   // Update Order Status Modal state
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [orderDeliveryStatus, setOrderDeliveryStatus] = useState<"PENDING" | "SHIPPED" | "DELIVERED" | "CANCELLED">("PENDING");
-  const [orderPaymentStatus, setOrderPaymentStatus] = useState<"PENDING" | "PAID" | "FAILED">("PENDING");
   const [orderSaving, setOrderSaving] = useState(false);
 
   // In-app Delete Confirmation state (no window.confirm)
@@ -80,8 +79,7 @@ export default function AdminDashboard() {
   const getAuthHeaders = () => {
     return {
       "Content-Type": "application/json",
-      "Authorization": token ? `Bearer ${token}` : `Bearer simulated-jwt-for-${user?.id}`,
-      "x-user-id": user?.id || "",
+      "Authorization": token ? `Bearer ${token}` : "",
     };
   };
 
@@ -290,7 +288,6 @@ export default function AdminDashboard() {
   const handleOpenOrderStatus = (order: Order) => {
     setEditingOrder(order);
     setOrderDeliveryStatus(order.deliveryStatus);
-    setOrderPaymentStatus(order.paymentStatus);
   };
 
   // Submit order status change
@@ -304,7 +301,6 @@ export default function AdminDashboard() {
         headers: getAuthHeaders(),
         body: JSON.stringify({
           deliveryStatus: orderDeliveryStatus,
-          paymentStatus: orderPaymentStatus,
         }),
       });
       const data = await res.json();
@@ -1375,21 +1371,6 @@ export default function AdminDashboard() {
                     <option value="SHIPPED">SHIPPED - En route with courier</option>
                     <option value="DELIVERED">DELIVERED - Successfully received</option>
                     <option value="CANCELLED">CANCELLED - Order voided</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-neutral-700 mb-1.5">
-                    Payment Status
-                  </label>
-                  <select
-                    value={orderPaymentStatus}
-                    onChange={(e) => setOrderPaymentStatus(e.target.value as any)}
-                    className="w-full px-3 py-2 bg-neutral-50 border border-neutral-200 rounded-xl outline-none focus:border-amber-500 text-xs"
-                  >
-                    <option value="PAID">PAID - Funds received</option>
-                    <option value="PENDING">PENDING - Payment awaiting verification</option>
-                    <option value="FAILED">FAILED - Transaction aborted</option>
                   </select>
                 </div>
 

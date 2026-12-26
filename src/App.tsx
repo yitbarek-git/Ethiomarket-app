@@ -44,7 +44,10 @@ export default function App() {
   // Check URL hash on load or change (supports direct navigation to #admin)
   useEffect(() => {
     const handleHash = () => {
-      if (window.location.hash === "#admin") {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("payment_return") === "1") {
+        setCurrentPage("cart-checkout");
+      } else if (window.location.hash === "#admin") {
         setCurrentPage("admin");
       }
     };
